@@ -1,72 +1,79 @@
 # CLI-dl
 
-CLI-dl is a simple interactive video downloader powered by [yt-dlp](https://github.com/yt-dlp/yt-dlp). Paste a video URL, inspect its title, author, and duration, choose a quality with the arrow keys, and watch the download progress directly in CMD.
+CLI-dl is a native Windows command-line interface for downloading videos with [yt-dlp](https://github.com/yt-dlp/yt-dlp). The CLI itself is written in C# and does not use Python. Python and yt-dlp remain external download dependencies.
 
-## Install on Windows
+## Install
 
-Install [Python 3.10 or newer](https://www.python.org/downloads/) and make sure the installer option **Add Python to PATH** is enabled. Then double-click `install.cmd`, or open CMD in this project folder and run:
+Once a GitHub Release exists, install the latest native `clidl.exe` from PowerShell:
 
-```cmd
-py -m pip install .
+```powershell
+Invoke-RestMethod https://raw.githubusercontent.com/MichuytDev/CLI-dl/main/install.ps1 | Invoke-Expression
 ```
 
-After installation, launch CLI-dl from a normal CMD window:
+Open a new CMD or PowerShell window and run:
 
 ```cmd
 clidl
 ```
 
-If Windows cannot find `clidl`, the Python Scripts folder is not on `PATH`. The most reliable alternative is [pipx](https://pipx.pypa.io/):
+On first run, CLI-dl checks for Python 3.10+ and yt-dlp. If either is missing, it displays:
 
-```cmd
-py -m pip install --user pipx
-py -m pipx ensurepath
-pipx install .
+```text
+Dependencies needed: both. Install?
+[·] Yes
+[ ] No
 ```
 
-Close and reopen CMD once after `ensurepath`, then type `clidl`.
+Use the up/down arrows and Enter. Choosing **Yes** installs Python through WinGet when needed, then installs the latest `yt-dlp[default]` package through pip. Choosing **No** exits without changing the computer.
 
 ## Usage
 
-CLI-dl saves videos in the current folder by default. To select a different destination:
+CLI-dl saves downloads in the current directory by default:
+
+```cmd
+clidl
+```
+
+Choose another directory with:
 
 ```cmd
 clidl --output "%USERPROFILE%\Downloads"
 ```
 
-Use the up/down arrow keys to select a quality, Enter to confirm, and Q to quit. High-quality formats often provide video and audio separately, so installing [FFmpeg](https://ffmpeg.org/download.html) and adding it to `PATH` is recommended.
-
-To remove CLI-dl, run the following command and confirm with `y`:
+Remove the installed native executable with:
 
 ```cmd
 clidl uninstall
 ```
 
-```text
-CLI-dl ver 0.01
-Easy Video Download
-https://github.com/MichuytDev/CLI-dl
+High-quality formats commonly provide separate video and audio streams. Install FFmpeg and add it to `PATH` if yt-dlp reports that merging requires FFmpeg.
 
-┌─ Place your video URL here
-└─> https://example.com/video
+## Build locally
 
-Title:    Example video
-Author:   Example creator
-Duration: 04:20
-
-[·] 1080p | 1920x1080
-[ ] 720p | 1280x720
-
-50.0% [▮▮▮▮▮▮▮▮·······] | 00:35 | 123.45 MB of 246.90 MB
-```
-
-## Development
-
-Run the tests without downloading anything:
+Install the [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0), then run:
 
 ```cmd
-py -m unittest discover -v
+build.cmd
 ```
+
+The self-contained Windows executable is created at:
+
+```text
+artifacts\windows-x64\clidl.exe
+```
+
+The executable contains the .NET runtime, so users do not need .NET installed.
+
+## Publish a GitHub Release
+
+The workflow in `.github/workflows/release.yml` builds and publishes `clidl.exe` whenever a version tag is pushed:
+
+```cmd
+git tag v0.01
+git push origin v0.01
+```
+
+The resulting GitHub Release is used automatically by `install.ps1`.
 
 ## License
 

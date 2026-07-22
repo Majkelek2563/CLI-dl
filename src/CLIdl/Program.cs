@@ -1,0 +1,726 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Text;
+using System.Text.Json;
+
+namespace CLIdl;
+
+internal static class Program
+{
+    private const string DisplayVersion = "0.01";
+    private const string Repository = "https://github.com/MichuytDev/CLI-dl";
+
+    public static async Task<int> Main(string[] args)
+    {
+        Console.OutputEncoding = Encoding.UTF8;
+        Console.InputEncoding = Encoding.UTF8;
+
+        if (args.Contains("--version", StringComparer.OrdinalIgnoreCase))
+        {
+            Console.WriteLine($"CLI-dl {DisplayVersion}");
+            return 0;
+        }
+
+        if (args.Length > 0 && args[0].Equals("uninstall", StringComparison.OrdinalIgnoreCase))
+        {
+            return Uninstall();
+        }
+
+        if (!TryParseOutputDirectory(args, out var outputDirectory))
+        {
+            PrintUsage();
+            return 2;
+        }
+
+        var ytDlp = await EnsureDependenciesAsync();
+        if (ytDlp is null)
+        {
+            return 1;
+        }
+
+        try
+        {
+            return await RunMenuAsync(ytDlp, outputDirectory);
+        }
+        catch (OperationCanceledException)
+        {
+            Console.WriteLine("\nGoodbye!");
+            return 130;
+        }
+        catch (Exception error)
+        {
+            Console.WriteLine($"\nCLI-dl failed: {error.Message}");
+            return 1;
+        }
+    }
+
+    private static bool TryParseOutputDirectory(string[] args, out string outputDirectory)
+    {
+        outputDirectory = Environment.CurrentDirectory;
+        for (var index = 0; index < args.Length; index++)
+        {
+            if (args[index] is "-h" or "--help")
+            {
+                PrintUsage();
+                Environment.Exit(0);
+            }
+
+            if (args[index] is not ("-o" or "--output") || index + 1 >= args.Length)
+            {
+                return false;
+            }
+
+            outputDirectory = Path.GetFullPath(args[++index]);
+        }
+        return true;
+    }
+
+    private static void PrintUsage()
+    {
+        Console.WriteLine("Usage: clidl [--output DIRECTORY]");
+        Console.WriteLine("       clidl uninstall");
+        Console.WriteLine("       clidl --version");
+    }
+
+    private static async Task<ToolCommand?> EnsureDependenciesAsync()
+    {
+        var python = await FindPythonAsync();
+        var ytDlp = await FindYtDlpAsync(python);
+        if (python is not null && ytDlp is not null)
+        {
+            return ytDlp;
+        }
+
+        var missing = DescribeMissingDependencies(python is not null, ytDlp is not null)!;
+
+        Console.WriteLine($"Dependencies needed: {missing}. Install?");
+        if (SelectMenu(["Yes", "No"], redirectedSelection: 1) != 0)
+        {
+            Console.WriteLine("CLI-dl cannot continue without the required dependencies.");
+            return null;
+        }
+
+        if (python is null)
+        {
+            if (!await InstallPythonAsync())
+            {
+                return null;
+            }
+            RefreshPath();
+            python = await FindPythonAsync();
+            if (python is null)
+            {
+                Console.WriteLine("Python installed, but CLI-dl could not locate it. Open a new CMD window and run clidl again.");
+                return null;
+            }
+        }
+
+        ytDlp ??= await FindYtDlpAsync(python);
+        if (ytDlp is null)
+        {
+            if (!await InstallYtDlpAsync(python))
+            {
+                return null;
+            }
+            RefreshPath();
+            ytDlp = await FindYtDlpAsync(python);
+        }
+
+        if (ytDlp is null)
+        {
+            Console.WriteLine("yt-dlp was installed, but CLI-dl could not start it.");
+        }
+        return ytDlp;
+    }
+
+    private static async Task<ToolCommand?> FindPythonAsync()
+    {
+        var candidates = new List<ToolCommand>
+        {
+            new("py", ["-3"]),
+            new("python", []),
+            new("python3", []),
+        };
+
+        if (OperatingSystem.IsWindows())
+        {
+            var localPrograms = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "Programs",
+                "Python");
+            if (Directory.Exists(localPrograms))
+            {
+                candidates.AddRange(
+                    Directory.EnumerateFiles(localPrograms, "python.exe", SearchOption.AllDirectories)
+                        .OrderDescending()
+                        .Select(path => new ToolCommand(path, [])));
+            }
+        }
+
+        foreach (var candidate in candidates)
+        {
+            var result = await ProcessRunner.CaptureAsync(
+                candidate,
+                ["-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)"]);
+            if (result.ExitCode == 0)
+            {
+                return candidate;
+            }
+        }
+        return null;
+    }
+
+    private static async Task<ToolCommand?> FindYtDlpAsync(ToolCommand? python)
+    {
+        var executable = new ToolCommand("yt-dlp", []);
+        if ((await ProcessRunner.CaptureAsync(executable, ["--version"])).ExitCode == 0)
+        {
+            return executable;
+        }
+
+        if (python is null)
+        {
+            return null;
+        }
+
+        var module = python.WithAdditionalPrefix("-m", "yt_dlp");
+        return (await ProcessRunner.CaptureAsync(module, ["--version"])).ExitCode == 0
+            ? module
+            : null;
+    }
+
+    private static async Task<bool> InstallPythonAsync()
+    {
+        Console.WriteLine("Installing Python with WinGet...");
+        var result = await ProcessRunner.InteractiveAsync(
+            new ToolCommand("winget", []),
+            [
+                "install", "--exact", "--id", "Python.Python.3.12", "--scope", "user",
+                "--silent", "--accept-package-agreements", "--accept-source-agreements",
+            ]);
+        if (result == 0)
+        {
+            return true;
+        }
+
+        Console.WriteLine("Python installation failed. Install Python 3.10 or newer from https://python.org/downloads/");
+        return false;
+    }
+
+    private static async Task<bool> InstallYtDlpAsync(ToolCommand python)
+    {
+        Console.WriteLine("Installing yt-dlp...");
+        var arguments = new[] { "-m", "pip", "install", "--user", "--upgrade", "yt-dlp[default]" };
+        var result = await ProcessRunner.InteractiveAsync(python, arguments);
+        if (result == 0)
+        {
+            return true;
+        }
+
+        Console.WriteLine("pip was unavailable; attempting to enable it...");
+        await ProcessRunner.InteractiveAsync(python, ["-m", "ensurepip", "--upgrade"]);
+        result = await ProcessRunner.InteractiveAsync(python, arguments);
+        if (result != 0)
+        {
+            Console.WriteLine("yt-dlp installation failed.");
+        }
+        return result == 0;
+    }
+
+    private static void RefreshPath()
+    {
+        var machine = Environment.GetEnvironmentVariable("Path", EnvironmentVariableTarget.Machine);
+        var user = Environment.GetEnvironmentVariable("Path", EnvironmentVariableTarget.User);
+        Environment.SetEnvironmentVariable("Path", $"{machine};{user}");
+    }
+
+    internal static string? DescribeMissingDependencies(bool hasPython, bool hasYtDlp) =>
+        (hasPython, hasYtDlp) switch
+        {
+            (true, true) => null,
+            (false, false) => "both",
+            (false, true) => "python",
+            (true, false) => "yt-dlp",
+        };
+
+    private static async Task<int> RunMenuAsync(ToolCommand ytDlp, string outputDirectory)
+    {
+        while (true)
+        {
+            ClearScreen();
+            PrintHeader();
+            Console.WriteLine("┌─ Place your video URL here");
+            Console.Write("└─> ");
+            var url = Console.ReadLine()?.Trim();
+            if (string.IsNullOrWhiteSpace(url))
+            {
+                Console.WriteLine("No URL entered.");
+                if (!ContinueOrQuit()) return 0;
+                continue;
+            }
+
+            Console.WriteLine("\nFetching video information...");
+            var video = await FetchVideoInfoAsync(ytDlp, url);
+            if (video is null)
+            {
+                if (!ContinueOrQuit()) return 1;
+                continue;
+            }
+
+            Console.WriteLine();
+            Console.WriteLine($"Title:    {video.Title}");
+            Console.WriteLine($"Author:   {video.Author}");
+            Console.WriteLine($"Duration: {FormatDuration(video.DurationSeconds)}");
+            Console.WriteLine();
+
+            if (video.Qualities.Count == 0)
+            {
+                Console.WriteLine("No downloadable video qualities were found.");
+                if (!ContinueOrQuit()) return 1;
+                continue;
+            }
+
+            Console.WriteLine("Select quality with ↑/↓, then press Enter (Q to quit):");
+            var selectedIndex = SelectMenu(video.Qualities.Select(item => item.Display).ToArray(), allowQuit: true);
+            if (selectedIndex < 0) return 0;
+            var selected = video.Qualities[selectedIndex];
+            Directory.CreateDirectory(outputDirectory);
+            Console.WriteLine($"Downloading {url} in {selected.Label} quality.");
+            var savedPath = await DownloadAsync(ytDlp, url, selected, outputDirectory);
+            if (savedPath is null)
+            {
+                if (!ContinueOrQuit()) return 1;
+                continue;
+            }
+
+            Console.WriteLine($"Saved in {savedPath}");
+            if (!ContinueOrQuit()) return 0;
+        }
+    }
+
+    private static async Task<VideoInfo?> FetchVideoInfoAsync(ToolCommand ytDlp, string url)
+    {
+        var result = await ProcessRunner.CaptureAsync(
+            ytDlp,
+            ["--no-playlist", "--dump-single-json", "--skip-download", "--no-warnings", url]);
+        if (result.ExitCode != 0)
+        {
+            Console.WriteLine($"Could not fetch this video: {result.ErrorSummary}");
+            return null;
+        }
+
+        try
+        {
+            using var document = JsonDocument.Parse(result.StandardOutput);
+            var root = document.RootElement;
+            var formats = root.TryGetProperty("formats", out var formatsElement)
+                ? formatsElement.EnumerateArray().Select(ParseFormat).Where(item => item is not null).Cast<MediaFormat>().ToList()
+                : [];
+            return new VideoInfo(
+                GetString(root, "title") ?? "Unknown",
+                GetString(root, "uploader") ?? GetString(root, "channel") ?? GetString(root, "creator") ?? "Unknown",
+                GetDouble(root, "duration"),
+                BuildQualities(formats));
+        }
+        catch (JsonException error)
+        {
+            Console.WriteLine($"yt-dlp returned invalid video information: {error.Message}");
+            return null;
+        }
+    }
+
+    private static MediaFormat? ParseFormat(JsonElement element)
+    {
+        var id = GetString(element, "format_id");
+        var height = GetInt(element, "height");
+        var videoCodec = GetString(element, "vcodec");
+        if (string.IsNullOrEmpty(id)) return null;
+        return new MediaFormat(
+            id,
+            GetString(element, "ext") ?? string.Empty,
+            GetInt(element, "width"),
+            height,
+            GetDouble(element, "fps"),
+            GetDouble(element, "tbr"),
+            GetDouble(element, "abr"),
+            GetDouble(element, "filesize") ?? GetDouble(element, "filesize_approx"),
+            !string.IsNullOrEmpty(videoCodec) && videoCodec != "none",
+            GetString(element, "acodec") is { } audioCodec && audioCodec != "none");
+    }
+
+    internal static List<Quality> BuildQualities(List<MediaFormat> formats)
+    {
+        var audioFormats = formats.Where(item => !item.HasVideo && item.HasAudio).ToList();
+        return formats
+            .Where(item => item.HasVideo && item.Height is > 0)
+            .GroupBy(item => item.Height!.Value)
+            .Select(group => group.MaxBy(item => (item.Fps ?? 0, item.Bitrate ?? 0, item.Width ?? 0, item.HasAudio ? 1 : 0))!)
+            .OrderByDescending(item => item.Height)
+            .Select(video => CreateQuality(video, audioFormats))
+            .ToList();
+    }
+
+    private static Quality CreateQuality(MediaFormat video, List<MediaFormat> audioFormats)
+    {
+        MediaFormat? audio = null;
+        if (!video.HasAudio)
+        {
+            var compatible = audioFormats.Where(item => IsCompatible(video.Extension, item.Extension)).ToList();
+            var candidates = compatible.Count > 0 ? compatible : audioFormats;
+            audio = candidates.Count > 0
+                ? candidates.MaxBy(item => (item.AudioBitrate ?? item.Bitrate ?? 0, item.Size ?? 0))
+                : null;
+        }
+
+        var selector = audio is null ? video.Id : $"{video.Id}+{audio.Id}";
+        var fpsSuffix = video.Fps > 30 ? Math.Round(video.Fps.Value).ToString(CultureInfo.InvariantCulture) : string.Empty;
+        var label = $"{video.Height}p{fpsSuffix}";
+        var resolution = video.Width is > 0 ? $"{video.Width}x{video.Height}" : $"?x{video.Height}";
+        var total = (video.Size ?? 0) + (audio?.Size ?? 0);
+        return new Quality(label, resolution, selector, total > 0 ? total : null);
+    }
+
+    private static bool IsCompatible(string videoExtension, string audioExtension) =>
+        videoExtension.Equals("mp4", StringComparison.OrdinalIgnoreCase)
+            ? audioExtension is "m4a" or "mp4"
+            : !videoExtension.Equals("webm", StringComparison.OrdinalIgnoreCase)
+                || audioExtension.Equals("webm", StringComparison.OrdinalIgnoreCase);
+
+    private static async Task<string?> DownloadAsync(
+        ToolCommand ytDlp,
+        string url,
+        Quality quality,
+        string outputDirectory)
+    {
+        var outputTemplate = Path.Combine(outputDirectory, "%(title)s [%(id)s].%(ext)s");
+        var arguments = new[]
+        {
+            "--no-playlist", "--quiet", "--progress", "--newline", "--no-warnings", "--no-simulate",
+            "--format", quality.FormatSelector,
+            "--output", outputTemplate,
+            "--progress-template", "download:CLIDL_PROGRESS|%(progress.filename)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s",
+            "--print", "after_move:CLIDL_PATH:%(filepath)s",
+            url,
+        };
+
+        var progress = new ProgressRenderer(quality.ExpectedBytes);
+        var errors = new List<string>();
+        string? savedPath = null;
+        var result = await ProcessRunner.StreamAsync(ytDlp, arguments, line =>
+        {
+            if (line.StartsWith("CLIDL_PROGRESS|", StringComparison.Ordinal))
+            {
+                progress.Update(line);
+            }
+            else if (line.StartsWith("CLIDL_PATH:", StringComparison.Ordinal))
+            {
+                savedPath = line["CLIDL_PATH:".Length..];
+            }
+        }, line =>
+        {
+            if (line.StartsWith("CLIDL_PROGRESS|", StringComparison.Ordinal))
+            {
+                progress.Update(line);
+            }
+            else if (!string.IsNullOrWhiteSpace(line))
+            {
+                errors.Add(line);
+            }
+        });
+
+        progress.Finish(result == 0);
+        if (result != 0)
+        {
+            Console.WriteLine($"Download failed: {errors.LastOrDefault() ?? "yt-dlp exited with an error."}");
+            if (errors.Any(line => line.Contains("ffmpeg", StringComparison.OrdinalIgnoreCase)))
+            {
+                Console.WriteLine("Install FFmpeg and ensure ffmpeg is available on PATH, then try again.");
+            }
+            return null;
+        }
+
+        return string.IsNullOrWhiteSpace(savedPath) ? outputDirectory : Path.GetFullPath(savedPath);
+    }
+
+    internal static int SelectMenu(
+        IReadOnlyList<string> options,
+        int redirectedSelection = 0,
+        bool allowQuit = false)
+    {
+        var selected = 0;
+        if (Console.IsInputRedirected || Console.IsOutputRedirected)
+        {
+            for (var index = 0; index < options.Count; index++)
+            {
+                Console.WriteLine($"{index + 1}. {options[index]}");
+            }
+            return redirectedSelection;
+        }
+
+        while (true)
+        {
+            for (var index = 0; index < options.Count; index++)
+            {
+                Console.WriteLine($"[{(index == selected ? '·' : ' ')}] {options[index]}");
+            }
+
+            var key = Console.ReadKey(intercept: true).Key;
+            if (key == ConsoleKey.UpArrow) selected = (selected - 1 + options.Count) % options.Count;
+            else if (key == ConsoleKey.DownArrow) selected = (selected + 1) % options.Count;
+            else if (key == ConsoleKey.Q && allowQuit) return -1;
+            else if (key == ConsoleKey.Enter)
+            {
+                Console.WriteLine();
+                return selected;
+            }
+
+            Console.SetCursorPosition(0, Math.Max(0, Console.CursorTop - options.Count));
+        }
+    }
+
+    private static bool ContinueOrQuit()
+    {
+        Console.WriteLine();
+        Console.WriteLine("Press Enter to download another video, or Q to quit.");
+        if (Console.IsInputRedirected) return false;
+        return Console.ReadKey(intercept: true).Key != ConsoleKey.Q;
+    }
+
+    private static void PrintHeader()
+    {
+        Console.WriteLine($"CLI-dl ver {DisplayVersion}");
+        Console.WriteLine("Easy Video Download");
+        Console.WriteLine($"MichuytDev/CLI-dl - {Repository}");
+        Console.WriteLine();
+    }
+
+    private static void ClearScreen()
+    {
+        if (!Console.IsOutputRedirected) Console.Clear();
+    }
+
+    internal static string FormatDuration(double? seconds)
+    {
+        if (seconds is null) return "Unknown";
+        var duration = TimeSpan.FromSeconds(Math.Max(0, seconds.Value));
+        return duration.TotalHours >= 1
+            ? $"{(int)duration.TotalHours:00}:{duration.Minutes:00}:{duration.Seconds:00}"
+            : $"{duration.Minutes:00}:{duration.Seconds:00}";
+    }
+
+    private static string? GetString(JsonElement element, string name) =>
+        element.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String
+            ? value.GetString()
+            : null;
+
+    private static double? GetDouble(JsonElement element, string name) =>
+        element.TryGetProperty(name, out var value) && value.TryGetDouble(out var number)
+            ? number
+            : null;
+
+    private static int? GetInt(JsonElement element, string name) =>
+        GetDouble(element, name) is { } value ? (int)value : null;
+
+    private static int Uninstall()
+    {
+        Console.Write("Uninstall CLI-dl? [y/n] ");
+        string answer;
+        while ((answer = (Console.ReadLine() ?? string.Empty).Trim().ToLowerInvariant()) is not ("y" or "n"))
+        {
+            Console.Write("Please enter y or n: ");
+        }
+        if (answer == "n")
+        {
+            Console.WriteLine("Uninstall cancelled.");
+            return 0;
+        }
+
+        var executable = Environment.ProcessPath;
+        if (!OperatingSystem.IsWindows() || string.IsNullOrEmpty(executable)
+            || !Path.GetFileName(executable).Equals("clidl.exe", StringComparison.OrdinalIgnoreCase))
+        {
+            Console.WriteLine("This development build cannot uninstall itself.");
+            return 1;
+        }
+
+        var executablePath = Path.GetFullPath(executable).Replace("'", "''");
+        var installDirectory = Path.GetDirectoryName(executable)!.Replace("'", "''");
+        var script = $"$p=Get-Process -Id {Environment.ProcessId} -ErrorAction SilentlyContinue; "
+            + "$p.WaitForExit(); "
+            + $"Remove-Item -LiteralPath '{executablePath}' -Force; "
+            + "$userPath=[Environment]::GetEnvironmentVariable('Path','User'); "
+            + $"$newPath=(($userPath -split ';') | Where-Object {{ $_.TrimEnd('\\') -ine '{installDirectory}' }}) -join ';'; "
+            + "[Environment]::SetEnvironmentVariable('Path',$newPath,'User')";
+        var encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
+        Process.Start(new ProcessStartInfo("powershell.exe")
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            ArgumentList =
+            {
+                "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", encoded,
+            },
+        });
+        Console.WriteLine("CLI-dl will be removed after this process exits.");
+        return 0;
+    }
+}
+
+internal sealed record ToolCommand(string FileName, IReadOnlyList<string> PrefixArguments)
+{
+    public ToolCommand WithAdditionalPrefix(params string[] arguments) =>
+        new(FileName, PrefixArguments.Concat(arguments).ToArray());
+}
+
+internal sealed record ProcessResult(int ExitCode, string StandardOutput, string StandardError)
+{
+    public string ErrorSummary => StandardError.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).LastOrDefault()
+        ?? "yt-dlp exited with an error.";
+}
+
+internal static class ProcessRunner
+{
+    public static async Task<ProcessResult> CaptureAsync(ToolCommand command, IEnumerable<string> arguments)
+    {
+        try
+        {
+            using var process = Create(command, arguments, redirect: true);
+            process.Start();
+            var standardOutput = process.StandardOutput.ReadToEndAsync();
+            var standardError = process.StandardError.ReadToEndAsync();
+            await process.WaitForExitAsync();
+            return new ProcessResult(process.ExitCode, await standardOutput, await standardError);
+        }
+        catch (Exception error) when (error is System.ComponentModel.Win32Exception or IOException)
+        {
+            return new ProcessResult(-1, string.Empty, error.Message);
+        }
+    }
+
+    public static async Task<int> InteractiveAsync(ToolCommand command, IEnumerable<string> arguments)
+    {
+        try
+        {
+            using var process = Create(command, arguments, redirect: false);
+            process.Start();
+            await process.WaitForExitAsync();
+            return process.ExitCode;
+        }
+        catch (Exception error) when (error is System.ComponentModel.Win32Exception or IOException)
+        {
+            Console.WriteLine(error.Message);
+            return -1;
+        }
+    }
+
+    public static async Task<int> StreamAsync(
+        ToolCommand command,
+        IEnumerable<string> arguments,
+        Action<string> onOutput,
+        Action<string> onError)
+    {
+        using var process = Create(command, arguments, redirect: true);
+        process.Start();
+        var outputTask = ReadLinesAsync(process.StandardOutput, onOutput);
+        var errorTask = ReadLinesAsync(process.StandardError, onError);
+        await Task.WhenAll(process.WaitForExitAsync(), outputTask, errorTask);
+        return process.ExitCode;
+    }
+
+    private static Process Create(ToolCommand command, IEnumerable<string> arguments, bool redirect)
+    {
+        var startInfo = new ProcessStartInfo(command.FileName)
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = redirect,
+            RedirectStandardError = redirect,
+            CreateNoWindow = redirect,
+        };
+        foreach (var argument in command.PrefixArguments.Concat(arguments))
+        {
+            startInfo.ArgumentList.Add(argument);
+        }
+        return new Process { StartInfo = startInfo };
+    }
+
+    private static async Task ReadLinesAsync(StreamReader reader, Action<string> handler)
+    {
+        while (await reader.ReadLineAsync() is { } line)
+        {
+            handler(line);
+        }
+    }
+}
+
+internal sealed class ProgressRenderer(double? expectedBytes)
+{
+    private const int ProgressBarWidth = 15;
+    private readonly Stopwatch _stopwatch = Stopwatch.StartNew();
+    private readonly Dictionary<string, double> _downloaded = [];
+    private readonly Dictionary<string, double> _totals = [];
+    private readonly object _sync = new();
+    private int _lastWidth;
+
+    public void Update(string line)
+    {
+        var fields = line.Split('|');
+        if (fields.Length < 5) return;
+        var format = fields[1];
+        var downloaded = ParseNumber(fields[2]);
+        var total = ParseNumber(fields[3]) ?? ParseNumber(fields[4]);
+        lock (_sync)
+        {
+            _downloaded[format] = downloaded ?? 0;
+            if (total is not null) _totals[format] = total.Value;
+            Render(false);
+        }
+    }
+
+    public void Finish(bool succeeded)
+    {
+        lock (_sync)
+        {
+            Render(succeeded);
+            Console.WriteLine();
+        }
+    }
+
+    private void Render(bool finished)
+    {
+        var downloaded = _downloaded.Values.Sum();
+        var total = expectedBytes ?? (_totals.Count > 0 ? _totals.Values.Sum() : 0);
+        if (finished) total = Math.Max(total, downloaded);
+        var ratio = finished ? 1 : total > 0 ? Math.Min(1, downloaded / total) : 0;
+        var filled = Math.Min(ProgressBarWidth, (int)Math.Round(ratio * ProgressBarWidth));
+        var bar = new string('▮', filled) + new string('·', ProgressBarWidth - filled);
+        var elapsed = _stopwatch.Elapsed;
+        var totalText = total > 0 ? FormatBytes(total) : "unknown";
+        var text = $"{ratio * 100,5:0.0}% [{bar}] | {(int)elapsed.TotalMinutes:00}:{elapsed.Seconds:00} | {FormatBytes(downloaded)} of {totalText}";
+        Console.Write($"\r{text}{new string(' ', Math.Max(0, _lastWidth - text.Length))}");
+        _lastWidth = text.Length;
+    }
+
+    private static double? ParseNumber(string value) =>
+        double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var number) ? number : null;
+
+    private static string FormatBytes(double bytes) => $"{Math.Max(0, bytes) / 1024 / 1024:0.00} MB";
+}
+
+internal sealed record MediaFormat(
+    string Id,
+    string Extension,
+    int? Width,
+    int? Height,
+    double? Fps,
+    double? Bitrate,
+    double? AudioBitrate,
+    double? Size,
+    bool HasVideo,
+    bool HasAudio);
+
+internal sealed record Quality(string Label, string Resolution, string FormatSelector, double? ExpectedBytes)
+{
+    public string Display => $"{Label} | {Resolution}";
+}
+
+internal sealed record VideoInfo(string Title, string Author, double? DurationSeconds, List<Quality> Qualities);
