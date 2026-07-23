@@ -7,7 +7,7 @@ namespace CLIdl;
 
 internal static class Program
 {
-    private const string DisplayVersion = "0.01";
+    private const string DisplayVersion = "0.02";
     private const string Repository = "https://github.com/MichuytDev/CLI-dl";
 
     public static async Task<int> Main(string[] args)
@@ -329,7 +329,7 @@ internal static class Program
         }
     }
 
-    private static MediaFormat? ParseFormat(JsonElement element)
+    internal static MediaFormat? ParseFormat(JsonElement element)
     {
         var id = GetString(element, "format_id");
         var height = GetInt(element, "height");
@@ -513,10 +513,17 @@ internal static class Program
             ? value.GetString()
             : null;
 
-    private static double? GetDouble(JsonElement element, string name) =>
-        element.TryGetProperty(name, out var value) && value.TryGetDouble(out var number)
-            ? number
-            : null;
+    private static double? GetDouble(JsonElement element, string name)
+    {
+        if (!element.TryGetProperty(name, out var value)) return null;
+        if (value.ValueKind == JsonValueKind.Number && value.TryGetDouble(out var number)) return number;
+        if (value.ValueKind == JsonValueKind.String
+            && double.TryParse(value.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out number))
+        {
+            return number;
+        }
+        return null;
+    }
 
     private static int? GetInt(JsonElement element, string name) =>
         GetDouble(element, name) is { } value ? (int)value : null;
