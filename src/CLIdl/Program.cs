@@ -527,6 +527,7 @@ internal static class Program
         arguments.AddRange(quality.AudioOnly
             ? ["--extract-audio", "--audio-format", quality.MergeContainer, "--audio-quality", "0"]
             : ["--merge-output-format", quality.MergeContainer]);
+        arguments.AddRange(TitleCleanupArguments);
         arguments.AddRange(
         [
             "--ffmpeg-location", dependencies.FfmpegPath,
@@ -603,6 +604,15 @@ internal static class Program
         TryDeleteStagingDirectory(stagingDirectory, outputDirectory);
         return finalPath;
     }
+
+    // Characters Windows does not allow in file names become a plain space
+    // (instead of yt-dlp's look-alike Unicode substitutes), then spacing is tidied up.
+    internal static readonly string[] TitleCleanupArguments =
+    [
+        "--replace-in-metadata", "title", """[\\/:*?"<>|]""", " ",
+        "--replace-in-metadata", "title", @"\s{2,}", " ",
+        "--replace-in-metadata", "title", @"^\s+|\s+$", "",
+    ];
 
     internal static string GetAvailablePath(string directory, string fileName)
     {

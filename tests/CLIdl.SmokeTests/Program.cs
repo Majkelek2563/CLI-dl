@@ -51,7 +51,10 @@ AssertEqual(140d, qualities[0].ExpectedBytes, "combined expected size");
 var command = new ToolCommand("py", ["-3"]).WithAdditionalPrefix("-m", "yt_dlp");
 AssertEqual("-3,-m,yt_dlp", string.Join(',', command.PrefixArguments), "tool command prefix");
 
-var namingDirectory = Path.Combine(Path.GetTempPath(), $"clidl-tests-{Guid.NewGuid():N}");
+var forbiddenPattern = new System.Text.RegularExpressions.Regex(CLIdl.Program.TitleCleanupArguments[2]);
+AssertEqual("a b c d e f g h i j", forbiddenPattern.Replace("a*b\\c?d:e|f\"g<h>i/j", " "), "forbidden characters become spaces");
+
+var namingDirectory =Path.Combine(Path.GetTempPath(), $"clidl-tests-{Guid.NewGuid():N}");
 Directory.CreateDirectory(namingDirectory);
 try
 {
