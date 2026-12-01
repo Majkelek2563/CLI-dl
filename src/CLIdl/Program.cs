@@ -32,15 +32,15 @@ internal static class Program
             return 2;
         }
 
-        var ytDlp = await EnsureDependenciesAsync();
-        if (ytDlp is null)
+        var dependencies = await EnsureDependenciesAsync();
+        if (dependencies is null)
         {
             return 1;
         }
 
         try
         {
-            return await RunMenuAsync(ytDlp, outputDirectory);
+            return await RunMenuAsync(dependencies, outputDirectory);
         }
         catch (OperationCanceledException)
         {
@@ -82,16 +82,27 @@ internal static class Program
         Console.WriteLine("       clidl --version");
     }
 
-    private static async Task<ToolCommand?> EnsureDependenciesAsync()
+    private static async Task<Dependencies?> EnsureDependenciesAsync()
     {
-        var python = await FindPythonAsync();
-        var ytDlp = await FindYtDlpAsync(python);
-        if (python is not null && ytDlp is not null)
+        var ytDlpTask = FindYtDlpExecutableAsync();
+        var ffmpegTask = FindFfmpegAsync();
+        await Task.WhenAll(ytDlpTask, ffmpegTask);
+
+        var ytDlp = await ytDlpTask;
+        var ffmpeg = await ffmpegTask;
+        ToolCommand? python = null;
+        if (ytDlp is null)
         {
-            return ytDlp;
+            python = await FindPythonAsync();
+            ytDlp = await FindYtDlpModuleAsync(python);
         }
 
-        var missing = DescribeMissingDependencies(python is not null, ytDlp is not null)!;
+        if (ytDlp is not null && ffmpeg is not null)
+        {
+            return new Dependencies(ytDlp, ffmpeg);
+        }
+
+        var missing = DescribeMissingDependencies(python is not null || ytDlp is not null, ytDlp is not null, ffmpeg is not null)!;
 
         Console.WriteLine($"Dependencies needed: {missing}. Install?");
         if (SelectMenu(["Yes", "No"], redirectedSelection: 1) != 0)
@@ -100,7 +111,7 @@ internal static class Program
             return null;
         }
 
-        if (python is null)
+        if (ytDlp is null && python is null)
         {
             if (!await InstallPythonAsync())
             {
@@ -115,7 +126,15 @@ internal static class Program
             }
         }
 
-        ytDlp ??= await FindYtDlpAsync(python);
+        if (ytDlp is null)
+        {
+            if (python is null)
+            {
+                Console.WriteLine("Python is required to install yt-dlp.");
+                return null;
+            }
+            ytDlp = await FindYtDlpModuleAsync(python);
+        }
         if (ytDlp is null)
         {
             if (!await InstallYtDlpAsync(python))
@@ -123,14 +142,31 @@ internal static class Program
                 return null;
             }
             RefreshPath();
-            ytDlp = await FindYtDlpAsync(python);
+            ytDlp = await FindYtDlpModuleAsync(python);
         }
 
         if (ytDlp is null)
         {
             Console.WriteLine("yt-dlp was installed, but CLI-dl could not start it.");
+            return null;
         }
-        return ytDlp;
+
+        if (ffmpeg is null)
+        {
+            if (!await InstallFfmpegAsync())
+            {
+                return null;
+            }
+            RefreshPath();
+            ffmpeg = await FindFfmpegAsync();
+        }
+
+        if (ffmpeg is null)
+        {
+            Console.WriteLine("FFmpeg was installed, but CLI-dl could not locate it. Open a new CMD window and run clidl again.");
+            return null;
+        }
+        return new Dependencies(ytDlp, ffmpeg);
     }
 
     private static async Task<ToolCommand?> FindPythonAsync()
@@ -170,7 +206,7 @@ internal static class Program
         return null;
     }
 
-    private static async Task<ToolCommand?> FindYtDlpAsync(ToolCommand? python)
+    private static async Task<ToolCommand?> FindYtDlpExecutableAsync()
     {
         var executable = new ToolCommand("yt-dlp", []);
         if ((await ProcessRunner.CaptureAsync(executable, ["--version"])).ExitCode == 0)
@@ -178,6 +214,11 @@ internal static class Program
             return executable;
         }
 
+        return null;
+    }
+
+    private static async Task<ToolCommand?> FindYtDlpModuleAsync(ToolCommand? python)
+    {
         if (python is null)
         {
             return null;
@@ -227,6 +268,55 @@ internal static class Program
         return result == 0;
     }
 
+    private static async Task<string?> FindFfmpegAsync()
+    {
+        // yt-dlp needs a real directory or file path here; a bare "ffmpeg" makes it
+        // silently skip merging, which leaves separate video and audio files behind.
+        var fileName = OperatingSystem.IsWindows() ? "ffmpeg.exe" : "ffmpeg";
+        var directories = new List<string> { AppContext.BaseDirectory };
+        directories.AddRange((Environment.GetEnvironmentVariable("PATH") ?? string.Empty)
+            .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(directory => directory.Trim('"')));
+
+        foreach (var directory in directories)
+        {
+            string candidate;
+            try
+            {
+                candidate = Path.GetFullPath(Path.Combine(directory, fileName));
+            }
+            catch (Exception error) when (error is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                continue;
+            }
+
+            if (File.Exists(candidate)
+                && (await ProcessRunner.CaptureAsync(new ToolCommand(candidate, []), ["-version"])).ExitCode == 0)
+            {
+                return Path.GetDirectoryName(candidate);
+            }
+        }
+        return null;
+    }
+
+    private static async Task<bool> InstallFfmpegAsync()
+    {
+        Console.WriteLine("Installing FFmpeg with WinGet...");
+        var result = await ProcessRunner.InteractiveAsync(
+            new ToolCommand("winget", []),
+            [
+                "install", "--exact", "--id", "Gyan.FFmpeg", "--scope", "user",
+                "--silent", "--accept-package-agreements", "--accept-source-agreements",
+            ]);
+        if (result == 0)
+        {
+            return true;
+        }
+
+        Console.WriteLine("FFmpeg installation failed. Install FFmpeg and ensure ffmpeg is available on PATH.");
+        return false;
+    }
+
     private static void RefreshPath()
     {
         var machine = Environment.GetEnvironmentVariable("Path", EnvironmentVariableTarget.Machine);
@@ -234,16 +324,22 @@ internal static class Program
         Environment.SetEnvironmentVariable("Path", $"{machine};{user}");
     }
 
-    internal static string? DescribeMissingDependencies(bool hasPython, bool hasYtDlp) =>
-        (hasPython, hasYtDlp) switch
+    internal static string? DescribeMissingDependencies(bool hasPython, bool hasYtDlp, bool hasFfmpeg)
+    {
+        var missing = new List<string>();
+        if (!hasPython) missing.Add("Python");
+        if (!hasYtDlp) missing.Add("yt-dlp");
+        if (!hasFfmpeg) missing.Add("FFmpeg");
+        return missing.Count switch
         {
-            (true, true) => null,
-            (false, false) => "both",
-            (false, true) => "python",
-            (true, false) => "yt-dlp",
+            0 => null,
+            1 => missing[0],
+            2 => $"{missing[0]} and {missing[1]}",
+            _ => $"{missing[0]}, {missing[1]}, and {missing[2]}",
         };
+    }
 
-    private static async Task<int> RunMenuAsync(ToolCommand ytDlp, string outputDirectory)
+    private static async Task<int> RunMenuAsync(Dependencies dependencies, string outputDirectory)
     {
         while (true)
         {
@@ -260,9 +356,22 @@ internal static class Program
             }
 
             Console.WriteLine("\nFetching video information...");
-            var video = await FetchVideoInfoAsync(ytDlp, url);
+            var video = await FetchVideoInfoAsync(dependencies.YtDlp, url);
             if (video is null)
             {
+                Console.Write("Attempt to download anyway? [y/n] ");
+                if (ReadYesNo())
+                {
+                    Directory.CreateDirectory(outputDirectory);
+                    var fallback = new Quality("best", "Unknown", "bestvideo+bestaudio/best", "mp4", null);
+                    var fallbackPath = await DownloadAsync(dependencies, url, fallback, outputDirectory);
+                    if (fallbackPath is not null)
+                    {
+                        Console.WriteLine($"Saved in {fallbackPath}");
+                        if (!ContinueOrQuit()) return 0;
+                        continue;
+                    }
+                }
                 if (!ContinueOrQuit()) return 1;
                 continue;
             }
@@ -285,8 +394,10 @@ internal static class Program
             if (selectedIndex < 0) return 0;
             var selected = video.Qualities[selectedIndex];
             Directory.CreateDirectory(outputDirectory);
-            Console.WriteLine($"Downloading {url} in {selected.Label} quality.");
-            var savedPath = await DownloadAsync(ytDlp, url, selected, outputDirectory);
+            Console.WriteLine(selected.AudioOnly
+                ? $"Downloading {url} as MP3 audio."
+                : $"Downloading {url} in {selected.Label} quality.");
+            var savedPath = await DownloadAsync(dependencies, url, selected, outputDirectory);
             if (savedPath is null)
             {
                 if (!ContinueOrQuit()) return 1;
@@ -302,7 +413,7 @@ internal static class Program
     {
         var result = await ProcessRunner.CaptureAsync(
             ytDlp,
-            ["--no-playlist", "--dump-single-json", "--skip-download", "--no-warnings", url]);
+            ["--no-playlist", "--dump-single-json", "--skip-download", "--no-warnings", "--encoding", "utf-8", "--", url]);
         if (result.ExitCode != 0)
         {
             Console.WriteLine($"Could not fetch this video: {result.ErrorSummary}");
@@ -316,11 +427,18 @@ internal static class Program
             var formats = root.TryGetProperty("formats", out var formatsElement)
                 ? formatsElement.EnumerateArray().Select(ParseFormat).Where(item => item is not null).Cast<MediaFormat>().ToList()
                 : [];
+            var qualities = BuildQualities(formats);
+            if (formats.Any(item => item.HasAudio))
+            {
+                var bestAudio = formats.Where(item => item.HasAudio && !item.HasVideo)
+                    .MaxBy(item => item.AudioBitrate ?? item.Bitrate ?? 0);
+                qualities.Add(new Quality("Audio only", "MP3", "bestaudio/best", "mp3", bestAudio?.Size, AudioOnly: true));
+            }
             return new VideoInfo(
                 GetString(root, "title") ?? "Unknown",
                 GetString(root, "uploader") ?? GetString(root, "channel") ?? GetString(root, "creator") ?? "Unknown",
                 GetDouble(root, "duration"),
-                BuildQualities(formats));
+                qualities);
         }
         catch (JsonException error)
         {
@@ -377,7 +495,12 @@ internal static class Program
         var label = $"{video.Height}p{fpsSuffix}";
         var resolution = video.Width is > 0 ? $"{video.Width}x{video.Height}" : $"?x{video.Height}";
         var total = (video.Size ?? 0) + (audio?.Size ?? 0);
-        return new Quality(label, resolution, selector, total > 0 ? total : null);
+        var mergeContainer = video.Extension.Equals("mp4", StringComparison.OrdinalIgnoreCase)
+            ? "mp4"
+            : video.Extension.Equals("webm", StringComparison.OrdinalIgnoreCase)
+                ? "webm"
+                : "mkv";
+        return new Quality(label, resolution, selector, mergeContainer, total > 0 ? total : null);
     }
 
     private static bool IsCompatible(string videoExtension, string audioExtension) =>
@@ -387,26 +510,38 @@ internal static class Program
                 || audioExtension.Equals("webm", StringComparison.OrdinalIgnoreCase);
 
     private static async Task<string?> DownloadAsync(
-        ToolCommand ytDlp,
+        Dependencies dependencies,
         string url,
         Quality quality,
         string outputDirectory)
     {
-        var outputTemplate = Path.Combine(outputDirectory, "%(title)s [%(id)s].%(ext)s");
-        var arguments = new[]
+        var stagingDirectory = Path.Combine(outputDirectory, $".clidl-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(stagingDirectory);
+        var outputTemplate = Path.Combine(stagingDirectory, "%(title)s.%(ext)s");
+        var arguments = new List<string>
         {
             "--no-playlist", "--quiet", "--progress", "--newline", "--no-warnings", "--no-simulate",
+            "--encoding", "utf-8",
             "--format", quality.FormatSelector,
-            "--output", outputTemplate,
-            "--progress-template", "download:CLIDL_PROGRESS|%(progress.filename)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s",
-            "--print", "after_move:CLIDL_PATH:%(filepath)s",
-            url,
         };
+        arguments.AddRange(quality.AudioOnly
+            ? ["--extract-audio", "--audio-format", quality.MergeContainer, "--audio-quality", "0"]
+            : ["--merge-output-format", quality.MergeContainer]);
+        arguments.AddRange(
+        [
+            "--ffmpeg-location", dependencies.FfmpegPath,
+            "--output", outputTemplate,
+            // The file name goes last because it may itself contain '|'.
+            "--progress-template", "download:CLIDL_PROGRESS|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.filename)s",
+            "--print", "after_move:CLIDL_PATH:%(filepath)s",
+            "--",
+            url,
+        ]);
 
         var progress = new ProgressRenderer(quality.ExpectedBytes);
         var errors = new List<string>();
         string? savedPath = null;
-        var result = await ProcessRunner.StreamAsync(ytDlp, arguments, line =>
+        var result = await ProcessRunner.StreamAsync(dependencies.YtDlp, arguments, line =>
         {
             if (line.StartsWith("CLIDL_PROGRESS|", StringComparison.Ordinal))
             {
@@ -436,10 +571,81 @@ internal static class Program
             {
                 Console.WriteLine("Install FFmpeg and ensure ffmpeg is available on PATH, then try again.");
             }
+            TryDeleteStagingDirectory(stagingDirectory, outputDirectory);
             return null;
         }
 
-        return string.IsNullOrWhiteSpace(savedPath) ? outputDirectory : Path.GetFullPath(savedPath);
+        if (string.IsNullOrWhiteSpace(savedPath) || !File.Exists(savedPath))
+        {
+            // Never throw away what was downloaded: move whatever yt-dlp produced.
+            var leftovers = Directory.EnumerateFiles(stagingDirectory)
+                .Where(path => !path.EndsWith(".part", StringComparison.OrdinalIgnoreCase)
+                    && !path.EndsWith(".ytdl", StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            if (leftovers.Count == 0)
+            {
+                Console.WriteLine("Download completed, but yt-dlp did not produce a file.");
+                TryDeleteStagingDirectory(stagingDirectory, outputDirectory);
+                return null;
+            }
+
+            var moved = leftovers.Select(path => MoveWithoutOverwrite(path, outputDirectory)).ToList();
+            TryDeleteStagingDirectory(stagingDirectory, outputDirectory);
+            if (moved.Count > 1)
+            {
+                Console.WriteLine("Video and audio could not be merged, so they were saved as separate files:");
+                foreach (var path in moved) Console.WriteLine($"  {path}");
+            }
+            return moved[0];
+        }
+
+        var finalPath = MoveWithoutOverwrite(savedPath, outputDirectory);
+        TryDeleteStagingDirectory(stagingDirectory, outputDirectory);
+        return finalPath;
+    }
+
+    internal static string GetAvailablePath(string directory, string fileName)
+    {
+        var candidate = Path.Combine(directory, fileName);
+        if (!File.Exists(candidate)) return candidate;
+        var stem = Path.GetFileNameWithoutExtension(fileName);
+        var extension = Path.GetExtension(fileName);
+        for (var number = 1; ; number++)
+        {
+            candidate = Path.Combine(directory, $"{stem} ({number}){extension}");
+            if (!File.Exists(candidate)) return candidate;
+        }
+    }
+
+    private static string MoveWithoutOverwrite(string sourcePath, string outputDirectory)
+    {
+        while (true)
+        {
+            var destination = GetAvailablePath(outputDirectory, Path.GetFileName(sourcePath));
+            try
+            {
+                File.Move(sourcePath, destination, overwrite: false);
+                return Path.GetFullPath(destination);
+            }
+            catch (IOException) when (File.Exists(destination))
+            {
+                // Another process claimed this name; choose the next number.
+            }
+        }
+    }
+
+    private static void TryDeleteStagingDirectory(string stagingDirectory, string outputDirectory)
+    {
+        try
+        {
+            if (Path.GetDirectoryName(Path.GetFullPath(stagingDirectory)) == Path.GetFullPath(outputDirectory)
+                && Path.GetFileName(stagingDirectory).StartsWith(".clidl-", StringComparison.Ordinal))
+            {
+                Directory.Delete(stagingDirectory, recursive: true);
+            }
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
     }
 
     internal static int SelectMenu(
@@ -484,6 +690,25 @@ internal static class Program
         Console.WriteLine("Press Enter to download another video, or Q to quit.");
         if (Console.IsInputRedirected) return false;
         return Console.ReadKey(intercept: true).Key != ConsoleKey.Q;
+    }
+
+    private static bool ReadYesNo()
+    {
+        if (Console.IsInputRedirected) return false;
+        while (true)
+        {
+            var key = Console.ReadKey(intercept: true).Key;
+            if (key == ConsoleKey.Y)
+            {
+                Console.WriteLine("y");
+                return true;
+            }
+            if (key == ConsoleKey.N)
+            {
+                Console.WriteLine("n");
+                return false;
+            }
+        }
     }
 
     private static void PrintHeader()
@@ -550,11 +775,10 @@ internal static class Program
             return 1;
         }
 
-        var executablePath = Path.GetFullPath(executable).Replace("'", "''");
         var installDirectory = Path.GetDirectoryName(executable)!.Replace("'", "''");
         var script = $"$p=Get-Process -Id {Environment.ProcessId} -ErrorAction SilentlyContinue; "
             + "$p.WaitForExit(); "
-            + $"Remove-Item -LiteralPath '{executablePath}' -Force; "
+            + $"Remove-Item -LiteralPath '{installDirectory}' -Recurse -Force; "
             + "$userPath=[Environment]::GetEnvironmentVariable('Path','User'); "
             + $"$newPath=(($userPath -split ';') | Where-Object {{ $_.TrimEnd('\\') -ine '{installDirectory}' }}) -join ';'; "
             + "[Environment]::SetEnvironmentVariable('Path',$newPath,'User')";
@@ -578,6 +802,8 @@ internal sealed record ToolCommand(string FileName, IReadOnlyList<string> Prefix
     public ToolCommand WithAdditionalPrefix(params string[] arguments) =>
         new(FileName, PrefixArguments.Concat(arguments).ToArray());
 }
+
+internal sealed record Dependencies(ToolCommand YtDlp, string FfmpegPath);
 
 internal sealed record ProcessResult(int ExitCode, string StandardOutput, string StandardError)
 {
@@ -643,6 +869,14 @@ internal static class ProcessRunner
             RedirectStandardError = redirect,
             CreateNoWindow = redirect,
         };
+        if (redirect)
+        {
+            // Titles and paths can contain any characters (ą, ę, ł, emoji...); keep them intact.
+            startInfo.StandardOutputEncoding = Encoding.UTF8;
+            startInfo.StandardErrorEncoding = Encoding.UTF8;
+            startInfo.Environment["PYTHONIOENCODING"] = "utf-8";
+            startInfo.Environment["PYTHONUTF8"] = "1";
+        }
         foreach (var argument in command.PrefixArguments.Concat(arguments))
         {
             startInfo.ArgumentList.Add(argument);
@@ -666,19 +900,24 @@ internal sealed class ProgressRenderer(double? expectedBytes)
     private readonly Dictionary<string, double> _downloaded = [];
     private readonly Dictionary<string, double> _totals = [];
     private readonly object _sync = new();
+    private double? _speed;
+    private double _shownRatio;
     private int _lastWidth;
 
     public void Update(string line)
     {
-        var fields = line.Split('|');
-        if (fields.Length < 5) return;
-        var format = fields[1];
-        var downloaded = ParseNumber(fields[2]);
-        var total = ParseNumber(fields[3]) ?? ParseNumber(fields[4]);
+        // CLIDL_PROGRESS|downloaded|total|estimate|speed|filename (filename may contain '|')
+        var fields = line.Split('|', 6);
+        if (fields.Length < 6) return;
+        var downloaded = ParseNumber(fields[1]);
+        var total = ParseNumber(fields[2]) ?? ParseNumber(fields[3]);
+        var speed = ParseNumber(fields[4]);
+        var format = fields[5];
         lock (_sync)
         {
             _downloaded[format] = downloaded ?? 0;
             if (total is not null) _totals[format] = total.Value;
+            if (speed is not null) _speed = speed;
             Render(false);
         }
     }
@@ -695,14 +934,21 @@ internal sealed class ProgressRenderer(double? expectedBytes)
     private void Render(bool finished)
     {
         var downloaded = _downloaded.Values.Sum();
-        var total = expectedBytes ?? (_totals.Count > 0 ? _totals.Values.Sum() : 0);
+        // yt-dlp's up-front size estimate is often low; trust real totals once they exceed it.
+        var total = Math.Max(expectedBytes ?? 0, _totals.Values.Sum());
         if (finished) total = Math.Max(total, downloaded);
-        var ratio = finished ? 1 : total > 0 ? Math.Min(1, downloaded / total) : 0;
+        // Totals grow as each stream (video, then audio) starts, so keep the bar moving forward only
+        // and leave 100% for when yt-dlp has actually finished.
+        var ratio = finished ? 1 : total > 0 ? Math.Min(0.999, downloaded / total) : 0;
+        if (!finished) ratio = _shownRatio = Math.Max(_shownRatio, ratio);
         var filled = Math.Min(ProgressBarWidth, (int)Math.Round(ratio * ProgressBarWidth));
         var bar = new string('▮', filled) + new string('·', ProgressBarWidth - filled);
         var elapsed = _stopwatch.Elapsed;
         var totalText = total > 0 ? FormatBytes(total) : "unknown";
-        var text = $"{ratio * 100,5:0.0}% [{bar}] | {(int)elapsed.TotalMinutes:00}:{elapsed.Seconds:00} | {FormatBytes(downloaded)} of {totalText}";
+        var speed = _speed ?? (elapsed.TotalSeconds > 0 ? downloaded / elapsed.TotalSeconds : 0);
+        var text = string.Create(
+            CultureInfo.InvariantCulture,
+            $"{ratio * 100,5:0.0}% [{bar}] | {(int)elapsed.TotalMinutes:00}:{elapsed.Seconds:00} | {FormatBytes(downloaded)} of {totalText} | {FormatBytes(speed)}/s");
         Console.Write($"\r{text}{new string(' ', Math.Max(0, _lastWidth - text.Length))}");
         _lastWidth = text.Length;
     }
@@ -710,7 +956,8 @@ internal sealed class ProgressRenderer(double? expectedBytes)
     private static double? ParseNumber(string value) =>
         double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var number) ? number : null;
 
-    private static string FormatBytes(double bytes) => $"{Math.Max(0, bytes) / 1024 / 1024:0.00} MB";
+    private static string FormatBytes(double bytes) =>
+        (Math.Max(0, bytes) / 1024 / 1024).ToString("0.00", CultureInfo.InvariantCulture) + "mb";
 }
 
 internal sealed record MediaFormat(
@@ -725,7 +972,13 @@ internal sealed record MediaFormat(
     bool HasVideo,
     bool HasAudio);
 
-internal sealed record Quality(string Label, string Resolution, string FormatSelector, double? ExpectedBytes)
+internal sealed record Quality(
+    string Label,
+    string Resolution,
+    string FormatSelector,
+    string MergeContainer,
+    double? ExpectedBytes,
+    bool AudioOnly = false)
 {
     public string Display => $"{Label} | {Resolution}";
 }

@@ -45,6 +45,19 @@ jobs:
           -p:DebugType=None
           -p:DebugSymbols=false
 
+      - name: Bundle FFmpeg
+        shell: pwsh
+        run: |
+          choco install ffmpeg --no-progress -y
+          Import-Module "$env:ChocolateyInstall/helpers/chocolateyProfile.psm1"
+          refreshenv
+          Copy-Item (Get-Command ffmpeg.exe).Source artifacts/windows-x64/ffmpeg.exe
+          Copy-Item (Get-Command ffprobe.exe).Source artifacts/windows-x64/ffprobe.exe
+
+      - name: Package Windows release
+        shell: pwsh
+        run: Compress-Archive -Path artifacts/windows-x64/clidl.exe,artifacts/windows-x64/ffmpeg.exe,artifacts/windows-x64/ffprobe.exe -DestinationPath artifacts/clidl-windows-x64.zip
+
       - name: Smoke test
         shell: pwsh
         run: .\artifacts\windows-x64\clidl.exe --version
@@ -55,6 +68,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: >-
           gh release create "${{ github.ref_name }}"
-          ".\artifacts\windows-x64\clidl.exe#CLI-dl for Windows x64"
+          ".\artifacts\clidl-windows-x64.zip#CLI-dl for Windows x64 (includes FFmpeg)"
           --title "CLI-dl ${{ github.ref_name }}"
           --generate-notes
