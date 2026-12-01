@@ -79,8 +79,8 @@ The executable contains the .NET runtime, so users do not need .NET installed. K
 The workflow in `.github/workflows/release.yml` builds and publishes `clidl.exe` whenever a version tag is pushed:
 
 ```cmd
-git tag v0.03
-git push origin v0.03
+git tag v0.04
+git push origin v0.04
 ```
 
 The resulting GitHub Release is used automatically by `install.ps1`.

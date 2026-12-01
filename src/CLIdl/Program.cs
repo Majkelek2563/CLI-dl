@@ -7,7 +7,7 @@ namespace CLIdl;
 
 internal static partial class Program
 {
-    internal const string DisplayVersion = "0.03";
+    internal const string DisplayVersion = "0.04";
     private const string RepositoryName = "Majkelek2563/CLI-dl";
     private const string Repository = $"https://github.com/{RepositoryName}";
 
