@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$Repository = "MichuytDev/CLI-dl"
+    [string]$Repository = "Majkelek2563/CLI-dl"
 )
 
 $ErrorActionPreference = "Stop"

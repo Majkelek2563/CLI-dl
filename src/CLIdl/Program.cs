@@ -8,7 +8,7 @@ namespace CLIdl;
 internal static class Program
 {
     private const string DisplayVersion = "0.02";
-    private const string Repository = "https://github.com/MichuytDev/CLI-dl";
+    private const string Repository = "https://github.com/Majkelek2563/CLI-dl";
 
     public static async Task<int> Main(string[] args)
     {
@@ -725,7 +725,7 @@ internal static class Program
     {
         Console.WriteLine($"CLI-dl ver {DisplayVersion}");
         Console.WriteLine("Easy Video Download");
-        Console.WriteLine($"MichuytDev/CLI-dl - {Repository}");
+        Console.WriteLine($"Majkelek2563/CLI-dl - {Repository}");
         Console.WriteLine();
     }
 

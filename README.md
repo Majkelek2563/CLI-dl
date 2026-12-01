@@ -7,7 +7,7 @@ CLI-dl is a native Windows command-line interface for downloading videos with [y
 Once a GitHub Release exists, install the latest native `clidl.exe` from PowerShell:
 
 ```powershell
-Invoke-RestMethod https://raw.githubusercontent.com/MichuytDev/CLI-dl/main/install.ps1 | Invoke-Expression
+Invoke-RestMethod https://raw.githubusercontent.com/Majkelek2563/CLI-dl/main/install.ps1 | Invoke-Expression
 ```
 
 Open a new CMD or PowerShell window and run:
