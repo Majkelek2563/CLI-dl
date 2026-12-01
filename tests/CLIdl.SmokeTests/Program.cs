@@ -54,6 +54,40 @@ AssertEqual("-3,-m,yt_dlp", string.Join(',', command.PrefixArguments), "tool com
 var forbiddenPattern = new System.Text.RegularExpressions.Regex(CLIdl.Program.TitleCleanupArguments[2]);
 AssertEqual("a b c d e f g h i j", forbiddenPattern.Replace("a*b\\c?d:e|f\"g<h>i/j", " "), "forbidden characters become spaces");
 
+// Version comparison (yt-dlp dates, nightlies, CLI-dl tags)
+AssertEqual(true, CLIdl.Program.CompareVersions("2026.12.01", "2026.11.23") > 0, "newer yt-dlp");
+AssertEqual(true, CLIdl.Program.CompareVersions("2026.11.23", "2026.11.23.123456") < 0, "nightly is newer than release");
+AssertEqual(0, CLIdl.Program.CompareVersions("v0.03", "0.03"), "tag prefix ignored");
+AssertEqual(true, CLIdl.Program.CompareVersions("v0.10", "0.04") > 0, "0.10 is newer than 0.04");
+
+// Uninstall never deletes a whole folder, and outside the install folder touches only clidl.exe
+var downloadsScript = CLIdl.Program.BuildUninstallScript(@"C:\Users\someone\Downloads\clidl.exe", 1234);
+AssertEqual(false, downloadsScript.Contains("-Recurse"), "uninstall never recurses");
+AssertEqual(false, downloadsScript.Contains("ffmpeg.exe"), "uninstall keeps other folders' ffmpeg");
+AssertEqual(false, downloadsScript.Contains("'C:\\Users\\someone\\Downloads') -and"), "uninstall keeps the Downloads folder");
+AssertContains("Downloads\\clidl.exe'", downloadsScript, "uninstall removes clidl.exe");
+var installedScript = CLIdl.Program.BuildUninstallScript(Path.Combine(CLIdl.Program.InstallDirectory, "clidl.exe"), 1234);
+AssertEqual(false, installedScript.Contains("-Recurse"), "installed uninstall never recurses");
+AssertContains("ffmpeg.exe", installedScript, "installed uninstall removes bundled ffmpeg");
+AssertContains("-not (Get-ChildItem", installedScript, "install folder removed only when empty");
+
+// Empty titles fall back to the video ID
+AssertContains("title:(?P<clidl_name>.+)", string.Join(' ', CLIdl.Program.TitleCleanupArguments), "empty title fallback");
+
+// Leftover temporary folders: abandoned ones go, ones still in use stay
+var stagingRoot = Path.Combine(Path.GetTempPath(), $"clidl-staging-{Guid.NewGuid():N}");
+var abandoned = Directory.CreateDirectory(Path.Combine(stagingRoot, CLIdl.Program.StagingPrefix + "old")).FullName;
+File.WriteAllText(Path.Combine(abandoned, "video.f137.mp4.part"), "x");
+File.WriteAllText(Path.Combine(abandoned, CLIdl.Program.StagingLockName), "");
+var inUse = Directory.CreateDirectory(Path.Combine(stagingRoot, CLIdl.Program.StagingPrefix + "busy")).FullName;
+using (new FileStream(Path.Combine(inUse, CLIdl.Program.StagingLockName), FileMode.Create, FileAccess.Write, FileShare.None))
+{
+    CLIdl.Program.DeleteAbandonedStagingDirectories(stagingRoot);
+    AssertEqual(false, Directory.Exists(abandoned), "abandoned temporary folder removed");
+    AssertEqual(true, Directory.Exists(inUse), "temporary folder in use kept");
+}
+Directory.Delete(stagingRoot, recursive: true);
+
 var namingDirectory =Path.Combine(Path.GetTempPath(), $"clidl-tests-{Guid.NewGuid():N}");
 Directory.CreateDirectory(namingDirectory);
 try

@@ -40,13 +40,23 @@ Choose another directory with:
 clidl --output "%USERPROFILE%\Downloads"
 ```
 
-Remove the installed native executable with:
+All commands:
 
-```cmd
-clidl uninstall
-```
+| Command | What it does |
+|---|---|
+| `clidl` | Download videos into the current folder |
+| `clidl --output DIRECTORY` | Download videos into `DIRECTORY` (short: `-o`) |
+| `clidl update` | Update CLI-dl to the latest GitHub release |
+| `clidl yt-dlp update` | Update yt-dlp to the latest version |
+| `clidl uninstall` | Remove CLI-dl (only its own files) |
+| `clidl --version` | Show the CLI-dl version |
+| `clidl help` | Show the command list |
 
-Existing files are never overwritten. Repeated downloads are saved as `Video title (1).mp4`, `Video title (2).mp4`, and so on.
+When a newer yt-dlp is available, CLI-dl asks on launch whether to update it. **Yes** updates now, **No** asks again next time, and **Skip** stops asking until an even newer version comes out.
+
+Existing files are never overwritten. Repeated downloads are saved as `Video title (1).mp4`, `Video title (2).mp4`, and so on. Characters Windows doesn't allow in file names (`* \ / ? : | " < >`) become spaces; if nothing is left of a title, the video ID is used as the name.
+
+Press Ctrl+C during a download to cancel it; unfinished files are cleaned up.
 
 ## Build locally
 

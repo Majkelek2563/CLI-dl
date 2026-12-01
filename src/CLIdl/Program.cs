@@ -5,15 +5,19 @@ using System.Text.Json;
 
 namespace CLIdl;
 
-internal static class Program
+internal static partial class Program
 {
-    private const string DisplayVersion = "0.03";
-    private const string Repository = "https://github.com/Majkelek2563/CLI-dl";
+    internal const string DisplayVersion = "0.03";
+    private const string RepositoryName = "Majkelek2563/CLI-dl";
+    private const string Repository = $"https://github.com/{RepositoryName}";
 
     public static async Task<int> Main(string[] args)
     {
         Console.OutputEncoding = Encoding.UTF8;
         Console.InputEncoding = Encoding.UTF8;
+        Console.CancelKeyPress += OnCancelKeyPress;
+        RegisterCloseHandlers();
+        DeleteOldExecutableAfterUpdate();
 
         if (args.Contains("--version", StringComparer.OrdinalIgnoreCase))
         {
@@ -21,9 +25,20 @@ internal static class Program
             return 0;
         }
 
-        if (args.Length > 0 && args[0].Equals("uninstall", StringComparison.OrdinalIgnoreCase))
+        if (args.Length > 0)
         {
-            return Uninstall();
+            switch (args[0].ToLowerInvariant())
+            {
+                case "help" or "-h" or "--help" or "/?":
+                    PrintUsage();
+                    return 0;
+                case "uninstall":
+                    return Uninstall();
+                case "update":
+                    return await SelfUpdateAsync();
+                case "yt-dlp" when args.Length > 1 && args[1].Equals("update", StringComparison.OrdinalIgnoreCase):
+                    return await YtDlpUpdateCommandAsync();
+            }
         }
 
         if (!TryParseOutputDirectory(args, out var outputDirectory))
@@ -37,6 +52,8 @@ internal static class Program
         {
             return 1;
         }
+
+        dependencies = await OfferYtDlpUpdateAsync(dependencies);
 
         try
         {
@@ -59,12 +76,6 @@ internal static class Program
         outputDirectory = Environment.CurrentDirectory;
         for (var index = 0; index < args.Length; index++)
         {
-            if (args[index] is "-h" or "--help")
-            {
-                PrintUsage();
-                Environment.Exit(0);
-            }
-
             if (args[index] is not ("-o" or "--output") || index + 1 >= args.Length)
             {
                 return false;
@@ -77,9 +88,16 @@ internal static class Program
 
     private static void PrintUsage()
     {
-        Console.WriteLine("Usage: clidl [--output DIRECTORY]");
-        Console.WriteLine("       clidl uninstall");
-        Console.WriteLine("       clidl --version");
+        Console.WriteLine($"CLI-dl {DisplayVersion} - easy video download");
+        Console.WriteLine();
+        Console.WriteLine("Commands:");
+        Console.WriteLine("  clidl                       Download videos (saved in the current folder)");
+        Console.WriteLine("  clidl --output DIRECTORY    Download videos into DIRECTORY (short: -o)");
+        Console.WriteLine("  clidl update                Update CLI-dl to the latest GitHub release");
+        Console.WriteLine("  clidl yt-dlp update         Update yt-dlp to the latest version");
+        Console.WriteLine("  clidl uninstall             Remove CLI-dl from this computer");
+        Console.WriteLine("  clidl --version             Show the CLI-dl version");
+        Console.WriteLine("  clidl help                  Show this list");
     }
 
     private static async Task<Dependencies?> EnsureDependenciesAsync()
@@ -515,9 +533,15 @@ internal static class Program
         Quality quality,
         string outputDirectory)
     {
-        var stagingDirectory = Path.Combine(outputDirectory, $".clidl-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(stagingDirectory);
-        var outputTemplate = Path.Combine(stagingDirectory, "%(title)s.%(ext)s");
+        DeleteAbandonedStagingDirectories(outputDirectory);
+        var stagingDirectory = Path.Combine(outputDirectory, $"{StagingPrefix}{Guid.NewGuid():N}");
+        var staging = Directory.CreateDirectory(stagingDirectory);
+        staging.Attributes |= FileAttributes.Hidden;
+        // Held open while downloading; once this process is gone, the folder counts as abandoned.
+        using var stagingLock = new FileStream(
+            Path.Combine(stagingDirectory, StagingLockName), FileMode.Create, FileAccess.Write, FileShare.None);
+        // clidl_name is the cleaned title; if nothing is left of it, the video ID is used instead.
+        var outputTemplate = Path.Combine(stagingDirectory, "%(clidl_name,id)s.%(ext)s");
         var arguments = new List<string>
         {
             "--no-playlist", "--quiet", "--progress", "--newline", "--no-warnings", "--no-simulate",
@@ -542,7 +566,12 @@ internal static class Program
         var progress = new ProgressRenderer(quality.ExpectedBytes);
         var errors = new List<string>();
         string? savedPath = null;
-        var result = await ProcessRunner.StreamAsync(dependencies.YtDlp, arguments, line =>
+        using var cancellation = new CancellationTokenSource();
+        _activeDownload = new ActiveDownload(cancellation, stagingDirectory, outputDirectory, stagingLock);
+        int result;
+        try
+        {
+            result = await ProcessRunner.StreamAsync(dependencies.YtDlp, arguments, line =>
         {
             if (line.StartsWith("CLIDL_PROGRESS|", StringComparison.Ordinal))
             {
@@ -562,9 +591,24 @@ internal static class Program
             {
                 errors.Add(line);
             }
-        });
+        }, cancellation.Token);
+        }
+        finally
+        {
+            _activeDownload = null;
+        }
+
+        if (cancellation.IsCancellationRequested)
+        {
+            progress.Finish(false);
+            Console.WriteLine("Download cancelled.");
+            stagingLock.Dispose();
+            TryDeleteStagingDirectory(stagingDirectory, outputDirectory);
+            return null;
+        }
 
         progress.Finish(result == 0);
+        stagingLock.Dispose();
         if (result != 0)
         {
             Console.WriteLine($"Download failed: {errors.LastOrDefault() ?? "yt-dlp exited with an error."}");
@@ -581,7 +625,8 @@ internal static class Program
             // Never throw away what was downloaded: move whatever yt-dlp produced.
             var leftovers = Directory.EnumerateFiles(stagingDirectory)
                 .Where(path => !path.EndsWith(".part", StringComparison.OrdinalIgnoreCase)
-                    && !path.EndsWith(".ytdl", StringComparison.OrdinalIgnoreCase))
+                    && !path.EndsWith(".ytdl", StringComparison.OrdinalIgnoreCase)
+                    && Path.GetFileName(path) != StagingLockName)
                 .ToList();
             if (leftovers.Count == 0)
             {
@@ -612,6 +657,8 @@ internal static class Program
         "--replace-in-metadata", "title", """[\\/:*?"<>|]""", " ",
         "--replace-in-metadata", "title", @"\s{2,}", " ",
         "--replace-in-metadata", "title", @"^\s+|\s+$", "",
+        // Copy only a non-empty title into clidl_name; the output template falls back to the ID.
+        "--parse-metadata", "title:(?P<clidl_name>.+)",
     ];
 
     internal static string GetAvailablePath(string directory, string fileName)
@@ -763,6 +810,50 @@ internal static class Program
     private static int? GetInt(JsonElement element, string name) =>
         GetDouble(element, name) is { } value ? (int)value : null;
 
+    // CLIDL_INSTALL_DIR exists for testing install-only commands (update, uninstall) safely.
+    internal static string InstallDirectory =>
+        Environment.GetEnvironmentVariable("CLIDL_INSTALL_DIR") is { Length: > 0 } overridden
+            ? overridden
+            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "CLI-dl");
+
+    internal static bool IsInInstallDirectory(string executable) =>
+        string.Equals(
+            Path.GetFullPath(Path.GetDirectoryName(executable)!).TrimEnd('\\'),
+            Path.GetFullPath(InstallDirectory).TrimEnd('\\'),
+            StringComparison.OrdinalIgnoreCase);
+
+    // Removes only CLI-dl's own files, never the folder's other contents. The folder itself is
+    // removed only when it is the CLI-dl install folder and nothing else is left in it.
+    internal static string BuildUninstallScript(string executable, int processId)
+    {
+        static string Quote(string value) => $"'{value.Replace("'", "''")}'";
+        var directory = Path.GetDirectoryName(Path.GetFullPath(executable))!;
+        var installed = IsInInstallDirectory(executable);
+        var files = new List<string> { Path.GetFullPath(executable), Path.GetFullPath(executable) + ".old" };
+        if (installed)
+        {
+            files.Add(Path.Combine(directory, "ffmpeg.exe"));
+            files.Add(Path.Combine(directory, "ffprobe.exe"));
+        }
+        files.Add(StateFilePath);
+
+        var script = new StringBuilder();
+        script.Append($"$p=Get-Process -Id {processId} -ErrorAction SilentlyContinue; if ($p) {{ $p.WaitForExit() }}; ");
+        script.Append($"foreach ($f in @({string.Join(",", files.Select(Quote))})) {{ Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }}; ");
+        string[] removeIfEmpty = installed ? [directory, StateDirectory] : [StateDirectory];
+        foreach (var emptyDirectory in removeIfEmpty)
+        {
+            script.Append($"if ((Test-Path -LiteralPath {Quote(emptyDirectory)}) -and -not (Get-ChildItem -LiteralPath {Quote(emptyDirectory)} -Force)) {{ Remove-Item -LiteralPath {Quote(emptyDirectory)} -Force }}; ");
+        }
+        if (installed)
+        {
+            script.Append("$userPath=[Environment]::GetEnvironmentVariable('Path','User'); ");
+            script.Append($"$newPath=(($userPath -split ';') | Where-Object {{ $_.TrimEnd('\\') -ine {Quote(directory.TrimEnd('\\'))} }}) -join ';'; ");
+            script.Append("[Environment]::SetEnvironmentVariable('Path',$newPath,'User')");
+        }
+        return script.ToString();
+    }
+
     private static int Uninstall()
     {
         Console.Write("Uninstall CLI-dl? [y/n] ");
@@ -785,13 +876,7 @@ internal static class Program
             return 1;
         }
 
-        var installDirectory = Path.GetDirectoryName(executable)!.Replace("'", "''");
-        var script = $"$p=Get-Process -Id {Environment.ProcessId} -ErrorAction SilentlyContinue; "
-            + "$p.WaitForExit(); "
-            + $"Remove-Item -LiteralPath '{installDirectory}' -Recurse -Force; "
-            + "$userPath=[Environment]::GetEnvironmentVariable('Path','User'); "
-            + $"$newPath=(($userPath -split ';') | Where-Object {{ $_.TrimEnd('\\') -ine '{installDirectory}' }}) -join ';'; "
-            + "[Environment]::SetEnvironmentVariable('Path',$newPath,'User')";
+        var script = BuildUninstallScript(executable, Environment.ProcessId);
         var encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
         Process.Start(new ProcessStartInfo("powershell.exe")
         {
@@ -829,6 +914,7 @@ internal static class ProcessRunner
         {
             using var process = Create(command, arguments, redirect: true);
             process.Start();
+            ChildProcessJob.Add(process);
             var standardOutput = process.StandardOutput.ReadToEndAsync();
             var standardError = process.StandardError.ReadToEndAsync();
             await process.WaitForExitAsync();
@@ -860,14 +946,26 @@ internal static class ProcessRunner
         ToolCommand command,
         IEnumerable<string> arguments,
         Action<string> onOutput,
-        Action<string> onError)
+        Action<string> onError,
+        CancellationToken cancellationToken = default)
     {
         using var process = Create(command, arguments, redirect: true);
         process.Start();
+        ChildProcessJob.Add(process);
+        using var registration = cancellationToken.Register(() => KillTree(process));
         var outputTask = ReadLinesAsync(process.StandardOutput, onOutput);
         var errorTask = ReadLinesAsync(process.StandardError, onError);
         await Task.WhenAll(process.WaitForExitAsync(), outputTask, errorTask);
         return process.ExitCode;
+    }
+
+    private static void KillTree(Process process)
+    {
+        try
+        {
+            if (!process.HasExited) process.Kill(entireProcessTree: true);
+        }
+        catch (Exception error) when (error is InvalidOperationException or System.ComponentModel.Win32Exception) { }
     }
 
     private static Process Create(ToolCommand command, IEnumerable<string> arguments, bool redirect)

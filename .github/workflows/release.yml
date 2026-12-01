@@ -51,8 +51,25 @@ jobs:
           choco install ffmpeg --no-progress -y
           Import-Module "$env:ChocolateyInstall/helpers/chocolateyProfile.psm1"
           refreshenv
-          Copy-Item (Get-Command ffmpeg.exe).Source artifacts/windows-x64/ffmpeg.exe
-          Copy-Item (Get-Command ffprobe.exe).Source artifacts/windows-x64/ffprobe.exe
+          # Get-Command finds Chocolatey's small redirect "shim", which only works on this machine.
+          # Copy the real programs from the package folder instead.
+          foreach ($tool in "ffmpeg.exe", "ffprobe.exe") {
+            $real = Get-ChildItem "$env:ChocolateyInstall\lib\ffmpeg" -Recurse -Filter $tool |
+              Sort-Object Length -Descending | Select-Object -First 1
+            if (-not $real -or $real.Length -lt 10MB) { throw "Could not find the real $tool (found: $($real.FullName))" }
+            Copy-Item $real.FullName "artifacts/windows-x64/$tool"
+          }
+
+      - name: Check bundled FFmpeg works on its own
+        shell: pwsh
+        run: |
+          $check = Join-Path $env:RUNNER_TEMP "ffmpeg-check"
+          New-Item -ItemType Directory $check -Force | Out-Null
+          Copy-Item artifacts/windows-x64/ffmpeg.exe, artifacts/windows-x64/ffprobe.exe $check
+          foreach ($tool in "ffmpeg.exe", "ffprobe.exe") {
+            & (Join-Path $check $tool) -version | Select-Object -First 1
+            if ($LASTEXITCODE -ne 0) { throw "$tool does not run outside the build folder" }
+          }
 
       - name: Package Windows release
         shell: pwsh
