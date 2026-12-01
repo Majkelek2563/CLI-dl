@@ -7,7 +7,7 @@ namespace CLIdl;
 
 internal static class Program
 {
-    private const string DisplayVersion = "0.02";
+    private const string DisplayVersion = "0.03";
     private const string Repository = "https://github.com/Majkelek2563/CLI-dl";
 
     public static async Task<int> Main(string[] args)
