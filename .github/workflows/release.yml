@@ -67,8 +67,10 @@ jobs:
           New-Item -ItemType Directory $check -Force | Out-Null
           Copy-Item artifacts/windows-x64/ffmpeg.exe, artifacts/windows-x64/ffprobe.exe $check
           foreach ($tool in "ffmpeg.exe", "ffprobe.exe") {
-            & (Join-Path $check $tool) -version | Select-Object -First 1
+            # Capture all output first: cutting the output short would make the tool look like it failed.
+            $output = & (Join-Path $check $tool) -version
             if ($LASTEXITCODE -ne 0) { throw "$tool does not run outside the build folder" }
+            $output | Select-Object -First 1
           }
 
       - name: Package Windows release
